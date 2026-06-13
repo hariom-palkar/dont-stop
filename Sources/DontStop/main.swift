@@ -1,0 +1,1957 @@
+import AppKit
+import Foundation
+import IOKit.pwr_mgt
+
+private let appSupportName = "DontStop"
+private let lookAwayIntervalSeconds: TimeInterval = 25 * 60
+private let lookAwayDurationSeconds = 30
+
+private enum MonoPalette {
+    static let canvasTop = NSColor(calibratedWhite: 0.060, alpha: 1.0)
+    static let canvasBottom = NSColor(calibratedWhite: 0.030, alpha: 1.0)
+    static let surface = NSColor(calibratedWhite: 1.0, alpha: 0.075)
+    static let surfaceRaised = NSColor(calibratedWhite: 1.0, alpha: 0.115)
+    static let surfacePressed = NSColor(calibratedWhite: 1.0, alpha: 0.155)
+    static let line = NSColor(calibratedWhite: 1.0, alpha: 0.165)
+    static let lineStrong = NSColor(calibratedWhite: 1.0, alpha: 0.28)
+    static let text = NSColor(calibratedWhite: 0.97, alpha: 1.0)
+    static let textSecondary = NSColor(calibratedWhite: 0.74, alpha: 1.0)
+    static let textMuted = NSColor(calibratedWhite: 0.56, alpha: 1.0)
+    static let control = NSColor(calibratedWhite: 1.0, alpha: 0.14)
+    static let controlStrong = NSColor(calibratedWhite: 1.0, alpha: 0.21)
+}
+
+private func applicationSupportDirectory() -> URL {
+    FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support", isDirectory: true)
+        .appendingPathComponent(appSupportName, isDirectory: true)
+}
+
+private struct DurationOption {
+    let title: String
+    let minutes: Int?
+
+    var storedValue: Int {
+        minutes ?? 0
+    }
+}
+
+private enum DurationOptions {
+    static let all: [DurationOption] = [
+        DurationOption(title: "Until stopped", minutes: nil),
+        DurationOption(title: "5 min", minutes: 5),
+        DurationOption(title: "15 min", minutes: 15),
+        DurationOption(title: "30 min", minutes: 30),
+        DurationOption(title: "1 hr", minutes: 60),
+        DurationOption(title: "2 hr", minutes: 120),
+        DurationOption(title: "4 hr", minutes: 240),
+        DurationOption(title: "8 hr", minutes: 480)
+    ]
+
+    static func option(forStoredValue storedValue: Int) -> DurationOption {
+        all.first { $0.storedValue == storedValue } ?? all[0]
+    }
+
+    static func title(for minutes: Int?) -> String {
+        all.first { $0.minutes == minutes }?.title ?? "\(minutes ?? 0) minutes"
+    }
+}
+
+private final class AppSettings {
+    private enum Key {
+        static let defaultDurationMinutes = "defaultDurationMinutes"
+        static let deactivateOnSleep = "deactivateOnSleep"
+        static let showWelcomeOnLaunch = "showWelcomeOnLaunch"
+        static let lookAwayRemindersEnabled = "lookAwayRemindersEnabled"
+    }
+
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        defaults.register(defaults: [
+            Key.defaultDurationMinutes: 0,
+            Key.deactivateOnSleep: true,
+            Key.showWelcomeOnLaunch: false,
+            Key.lookAwayRemindersEnabled: true
+        ])
+    }
+
+    var defaultDurationMinutes: Int? {
+        get {
+            let rawValue = defaults.integer(forKey: Key.defaultDurationMinutes)
+            return rawValue > 0 ? rawValue : nil
+        }
+        set {
+            defaults.set(newValue ?? 0, forKey: Key.defaultDurationMinutes)
+        }
+    }
+
+    var deactivateOnSleep: Bool {
+        get { defaults.bool(forKey: Key.deactivateOnSleep) }
+        set { defaults.set(newValue, forKey: Key.deactivateOnSleep) }
+    }
+
+    var showWelcomeOnLaunch: Bool {
+        get { defaults.bool(forKey: Key.showWelcomeOnLaunch) }
+        set { defaults.set(newValue, forKey: Key.showWelcomeOnLaunch) }
+    }
+
+    var lookAwayRemindersEnabled: Bool {
+        get { defaults.bool(forKey: Key.lookAwayRemindersEnabled) }
+        set { defaults.set(newValue, forKey: Key.lookAwayRemindersEnabled) }
+    }
+}
+
+private enum AppIconFactory {
+    static func menuBarIcon(active: Bool) -> NSImage {
+        let size: CGFloat = 18
+        let image = NSImage(size: NSSize(width: size, height: size))
+        image.lockFocus()
+
+        let bounds = NSRect(x: 1, y: 1, width: size - 2, height: size - 2)
+        let circle = NSBezierPath(ovalIn: bounds)
+
+        if active {
+            MonoPalette.text.setFill()
+            circle.fill()
+        } else {
+            MonoPalette.textMuted.setStroke()
+            circle.lineWidth = 2
+            circle.stroke()
+        }
+
+        let pulse = NSBezierPath()
+        pulse.move(to: NSPoint(x: 4, y: 9))
+        pulse.line(to: NSPoint(x: 6.7, y: 9))
+        pulse.line(to: NSPoint(x: 8.4, y: 12.7))
+        pulse.line(to: NSPoint(x: 10.9, y: 5.4))
+        pulse.line(to: NSPoint(x: 12.7, y: 9))
+        pulse.line(to: NSPoint(x: 15, y: 9))
+        (active ? NSColor.black.withAlphaComponent(0.86) : MonoPalette.textMuted).setStroke()
+        pulse.lineWidth = 2.0
+        pulse.lineCapStyle = .round
+        pulse.lineJoinStyle = .round
+        pulse.stroke()
+
+        image.unlockFocus()
+        image.isTemplate = false
+        return image
+    }
+
+    static func icon(size: CGFloat) -> NSImage {
+        let image = NSImage(size: NSSize(width: size, height: size))
+        image.lockFocus()
+
+        let bounds = NSRect(x: 0, y: 0, width: size, height: size)
+        let outer = NSBezierPath(roundedRect: bounds.insetBy(dx: size * 0.06, dy: size * 0.06), xRadius: size * 0.18, yRadius: size * 0.18)
+        NSGradient(colors: [
+            NSColor(calibratedWhite: 0.30, alpha: 1.0),
+            NSColor(calibratedWhite: 0.10, alpha: 1.0)
+        ])?.draw(in: outer, angle: 270)
+
+        MonoPalette.lineStrong.setStroke()
+        outer.lineWidth = size * 0.018
+        outer.stroke()
+
+        let inner = NSBezierPath(roundedRect: bounds.insetBy(dx: size * 0.24, dy: size * 0.22), xRadius: size * 0.08, yRadius: size * 0.08)
+        NSGradient(colors: [
+            NSColor(calibratedWhite: 0.94, alpha: 1.0),
+            NSColor(calibratedWhite: 0.64, alpha: 1.0)
+        ])?.draw(in: inner, angle: 270)
+
+        let pulse = NSBezierPath()
+        pulse.move(to: NSPoint(x: size * 0.31, y: size * 0.50))
+        pulse.line(to: NSPoint(x: size * 0.41, y: size * 0.50))
+        pulse.line(to: NSPoint(x: size * 0.48, y: size * 0.64))
+        pulse.line(to: NSPoint(x: size * 0.57, y: size * 0.36))
+        pulse.line(to: NSPoint(x: size * 0.65, y: size * 0.50))
+        pulse.line(to: NSPoint(x: size * 0.73, y: size * 0.50))
+        NSColor.black.withAlphaComponent(0.84).setStroke()
+        pulse.lineWidth = max(3, size * 0.045)
+        pulse.lineCapStyle = .round
+        pulse.lineJoinStyle = .round
+        pulse.stroke()
+
+        let text = "DS" as NSString
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        let textRect = NSRect(x: size * 0.18, y: size * 0.08, width: size * 0.64, height: size * 0.22)
+        text.draw(in: textRect, withAttributes: [
+            .font: NSFont.systemFont(ofSize: size * 0.13, weight: .bold),
+            .foregroundColor: NSColor.black.withAlphaComponent(0.68),
+            .paragraphStyle: paragraph
+        ])
+
+        image.unlockFocus()
+        return image
+    }
+}
+
+private final class ArcBackdropView: NSView {
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let bounds = self.bounds
+        NSGradient(colors: [
+            MonoPalette.canvasTop,
+            MonoPalette.canvasBottom
+        ])?.draw(in: bounds, angle: 260)
+    }
+}
+
+private final class ActionTileControl: NSControl {
+    private let materialView = NSVisualEffectView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let subtitleLabel = NSTextField(labelWithString: "")
+    private let badgeLabel = NSTextField(labelWithString: "")
+    private let emphasized: Bool
+
+    init(emphasized: Bool, badge: String) {
+        self.emphasized = emphasized
+        super.init(frame: .zero)
+        setup(badge: badge)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var acceptsFirstResponder: Bool { true }
+
+    func setText(title: String, subtitle: String) {
+        titleLabel.stringValue = title
+        subtitleLabel.stringValue = subtitle
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        setPressed(true)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        setPressed(false)
+        if inside {
+            sendAction(action, to: target)
+        }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 36 || event.keyCode == 49 {
+            sendAction(action, to: target)
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    private func setup(badge: String) {
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 18
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.18
+        layer?.shadowRadius = 10
+        layer?.shadowOffset = NSSize(width: 0, height: -4)
+
+        materialView.translatesAutoresizingMaskIntoConstraints = false
+        materialView.material = .hudWindow
+        materialView.blendingMode = .withinWindow
+        materialView.state = .active
+        materialView.wantsLayer = true
+        materialView.layer?.backgroundColor = (emphasized ? MonoPalette.surfaceRaised : MonoPalette.surface).cgColor
+        materialView.layer?.borderColor = (emphasized ? MonoPalette.lineStrong : MonoPalette.line).cgColor
+        materialView.layer?.borderWidth = 1
+        materialView.layer?.cornerRadius = 18
+
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        badgeLabel.stringValue = badge
+        badgeLabel.alignment = .center
+        badgeLabel.font = NSFont.systemFont(ofSize: 11, weight: .heavy)
+        badgeLabel.textColor = emphasized ? MonoPalette.text : MonoPalette.textSecondary
+        badgeLabel.wantsLayer = true
+        badgeLabel.layer?.backgroundColor = (emphasized ? MonoPalette.controlStrong : MonoPalette.control).cgColor
+        badgeLabel.layer?.cornerRadius = 11
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = NSFont.systemFont(ofSize: 22, weight: .semibold)
+        titleLabel.textColor = MonoPalette.text
+
+        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        subtitleLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        subtitleLabel.textColor = MonoPalette.textSecondary
+        subtitleLabel.maximumNumberOfLines = 2
+        subtitleLabel.lineBreakMode = .byWordWrapping
+
+        let textStack = NSStackView(views: [badgeLabel, titleLabel, subtitleLabel])
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 7
+
+        addSubview(materialView)
+        materialView.addSubview(textStack)
+
+        NSLayoutConstraint.activate([
+            materialView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            materialView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            materialView.topAnchor.constraint(equalTo: topAnchor),
+            materialView.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            textStack.leadingAnchor.constraint(equalTo: materialView.leadingAnchor, constant: 20),
+            textStack.trailingAnchor.constraint(equalTo: materialView.trailingAnchor, constant: -20),
+            textStack.centerYAnchor.constraint(equalTo: materialView.centerYAnchor),
+
+            badgeLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 58),
+            badgeLabel.heightAnchor.constraint(equalToConstant: 22)
+        ])
+    }
+
+    private func setPressed(_ pressed: Bool) {
+        alphaValue = pressed ? 0.82 : 1.0
+        materialView.layer?.backgroundColor = (pressed ? MonoPalette.surfacePressed : (emphasized ? MonoPalette.surfaceRaised : MonoPalette.surface)).cgColor
+    }
+}
+
+private func isDarkAppearance(_ appearance: NSAppearance) -> Bool {
+    appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+}
+
+private func adaptiveColor(for view: NSView, light: NSColor, dark: NSColor) -> NSColor {
+    isDarkAppearance(view.effectiveAppearance) ? dark : light
+}
+
+private class AppearanceAwareVisualEffectView: NSVisualEffectView {
+    var onAppearanceChange: (() -> Void)?
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onAppearanceChange?()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        onAppearanceChange?()
+    }
+}
+
+private final class GlassPanelView: AppearanceAwareVisualEffectView {
+    override var isOpaque: Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+
+        let radius: CGFloat = 18
+        let bounds = self.bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius)
+        let dark = isDarkAppearance(effectiveAppearance)
+
+        NSGraphicsContext.saveGraphicsState()
+        path.addClip()
+
+        let sheenColors: [NSColor] = dark
+            ? [
+                NSColor.white.withAlphaComponent(0.11),
+                NSColor.white.withAlphaComponent(0.025),
+                NSColor.black.withAlphaComponent(0.10)
+            ]
+            : [
+                NSColor.white.withAlphaComponent(0.22),
+                NSColor.white.withAlphaComponent(0.06),
+                NSColor.black.withAlphaComponent(0.035)
+            ]
+        NSGradient(colors: sheenColors)?.draw(in: bounds, angle: 300)
+
+        let edgeGlow = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1.5), xRadius: radius - 1.5, yRadius: radius - 1.5)
+        (dark ? NSColor.white.withAlphaComponent(0.045) : NSColor.white.withAlphaComponent(0.12)).setStroke()
+        edgeGlow.lineWidth = 1
+        edgeGlow.stroke()
+
+        NSGraphicsContext.restoreGraphicsState()
+
+        (dark ? NSColor.white.withAlphaComponent(0.22) : NSColor.white.withAlphaComponent(0.46)).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+    }
+}
+
+private final class AppearanceAwareView: NSView {
+    var onAppearanceChange: ((AppearanceAwareView) -> Void)?
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onAppearanceChange?(self)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        onAppearanceChange?(self)
+    }
+}
+
+private final class WelcomeWindowController: NSWindowController {
+    private let settings: AppSettings
+    private let durationPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let displayPolicyControl = NSSegmentedControl(labels: ["Sleep", "Stay on"], trackingMode: .selectOne, target: nil, action: nil)
+    private let awakeSwitch = NSSwitch()
+    private let lidSwitch = NSSwitch()
+    private var isAwakeActive = false
+
+    var onToggleAwake: (() -> Void)?
+    var onToggleLidAssist: (() -> Void)?
+    var onDisplayPolicyChanged: ((Bool) -> Void)?
+    var onSettingsChanged: (() -> Void)?
+    var isLidAssistEnabledProvider: (() -> Bool)?
+    var isDisplayAwakeProvider: (() -> Bool)?
+
+    init(settings: AppSettings) {
+        self.settings = settings
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 226),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Don't Stop"
+        window.appearance = nil
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        window.isReleasedWhenClosed = false
+        window.isMovableByWindowBackground = true
+        window.hasShadow = true
+        window.level = .statusBar
+        window.collectionBehavior = [.canJoinAllSpaces, .transient]
+
+        super.init(window: window)
+        buildContent()
+        refresh()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func refresh(awakeActive: Bool? = nil) {
+        if let awakeActive {
+            isAwakeActive = awakeActive
+        }
+
+        let selected = DurationOptions.option(forStoredValue: settings.defaultDurationMinutes ?? 0)
+        durationPopUp.selectItem(withTitle: selected.title)
+        displayPolicyControl.selectedSegment = (isDisplayAwakeProvider?() ?? false) ? 1 : 0
+        awakeSwitch.state = isAwakeActive ? .on : .off
+        lidSwitch.state = (isLidAssistEnabledProvider?() ?? false) ? .on : .off
+    }
+
+    @objc private func durationChanged() {
+        let index = durationPopUp.indexOfSelectedItem
+        guard DurationOptions.all.indices.contains(index) else {
+            return
+        }
+        settings.defaultDurationMinutes = DurationOptions.all[index].minutes
+        onSettingsChanged?()
+    }
+
+    @objc private func displayPolicyChanged() {
+        onDisplayPolicyChanged?(displayPolicyControl.selectedSegment == 1)
+        refresh()
+    }
+
+    @objc private func awakeSwitchChanged() {
+        onToggleAwake?()
+        refresh()
+    }
+
+    @objc private func lidSwitchChanged() {
+        onToggleLidAssist?()
+        refresh()
+    }
+
+    private func buildContent() {
+        guard let window else {
+            return
+        }
+
+        window.standardWindowButton(.closeButton)?.isHidden = true
+        window.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        window.standardWindowButton(.zoomButton)?.isHidden = true
+
+        let content = GlassPanelView()
+        content.material = .underWindowBackground
+        content.blendingMode = .behindWindow
+        content.state = .active
+        content.wantsLayer = true
+        content.layer?.cornerRadius = 18
+        if #available(macOS 10.15, *) {
+            content.layer?.cornerCurve = .continuous
+        }
+        content.layer?.masksToBounds = true
+        content.onAppearanceChange = { [weak self, weak content] in
+            guard let self, let content else { return }
+            self.applyContentAppearance(to: content)
+        }
+        applyContentAppearance(to: content)
+        window.contentView = content
+
+        durationPopUp.addItems(withTitles: DurationOptions.all.map(\.title))
+        configurePopUp(durationPopUp, action: #selector(durationChanged))
+
+        configureSegmentedControl(displayPolicyControl, action: #selector(displayPolicyChanged))
+
+        configureSwitch(awakeSwitch, action: #selector(awakeSwitchChanged))
+        configureSwitch(lidSwitch, action: #selector(lidSwitchChanged))
+
+        let controlsStack = NSStackView(views: [
+            makeSettingRow(
+                title: "Mac stays awake",
+                subtitle: "Blocks idle sleep",
+                control: awakeSwitch
+            ),
+            makeThinDivider(),
+            makePickerRow(title: "Screen", control: displayPolicyControl),
+            makePickerRow(title: "Auto stop", control: durationPopUp),
+            makeDivider(),
+            makeSettingRow(
+                title: "Run with lid closed",
+                subtitle: "Long tasks keep running",
+                control: lidSwitch
+            ),
+            makeRiskRow()
+        ])
+        controlsStack.translatesAutoresizingMaskIntoConstraints = false
+        controlsStack.orientation = .vertical
+        controlsStack.alignment = .width
+        controlsStack.spacing = 0
+
+        content.addSubview(controlsStack)
+
+        NSLayoutConstraint.activate([
+            controlsStack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            controlsStack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            controlsStack.topAnchor.constraint(equalTo: content.topAnchor, constant: 14),
+            controlsStack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12)
+        ])
+    }
+
+    private var primaryText: NSColor {
+        .labelColor
+    }
+
+    private var secondaryText: NSColor {
+        .secondaryLabelColor
+    }
+
+    private var mutedText: NSColor {
+        .tertiaryLabelColor
+    }
+
+    private func makeLabel(_ text: String, size: CGFloat, weight: NSFont.Weight, color: NSColor) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.font = NSFont.systemFont(ofSize: size, weight: weight)
+        label.textColor = color
+        label.maximumNumberOfLines = 0
+        label.lineBreakMode = .byWordWrapping
+        return label
+    }
+
+    private func applyContentAppearance(to content: NSVisualEffectView) {
+        content.material = .underWindowBackground
+        content.layer?.backgroundColor = NSColor.clear.cgColor
+        content.layer?.borderWidth = 0
+        content.needsDisplay = true
+    }
+
+    private func applyGroupAppearance(to panel: AppearanceAwareView) {
+        panel.layer?.backgroundColor = adaptiveColor(
+            for: panel,
+            light: NSColor(calibratedWhite: 1.0, alpha: 0.20),
+            dark: NSColor(calibratedWhite: 1.0, alpha: 0.08)
+        ).cgColor
+        panel.layer?.borderColor = adaptiveColor(
+            for: panel,
+            light: NSColor(calibratedWhite: 1.0, alpha: 0.26),
+            dark: NSColor(calibratedWhite: 1.0, alpha: 0.14)
+        ).cgColor
+    }
+
+    private func makeGroup(_ rows: [NSView]) -> NSView {
+        let panel = AppearanceAwareView()
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        panel.wantsLayer = true
+        panel.layer?.borderWidth = 1
+        panel.layer?.cornerRadius = 15
+        panel.onAppearanceChange = { [weak self] panel in
+            self?.applyGroupAppearance(to: panel)
+        }
+        applyGroupAppearance(to: panel)
+
+        let stack = NSStackView(views: rows)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .width
+        stack.spacing = 0
+
+        panel.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: 10),
+            stack.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -10),
+            stack.topAnchor.constraint(equalTo: panel.topAnchor, constant: 8),
+            stack.bottomAnchor.constraint(equalTo: panel.bottomAnchor, constant: -8)
+        ])
+
+        return panel
+    }
+
+    private func makeSettingRow(title: String, subtitle: String?, control: NSView) -> NSView {
+        let titleLabel = makeLabel(title, size: 13, weight: .semibold, color: primaryText)
+        titleLabel.maximumNumberOfLines = 1
+
+        var textViews: [NSView] = [titleLabel]
+        if let subtitle {
+            let subtitleLabel = makeLabel(subtitle, size: 10, weight: .medium, color: secondaryText)
+            subtitleLabel.preferredMaxLayoutWidth = 230
+            textViews.append(subtitleLabel)
+        }
+
+        let textStack = NSStackView(views: textViews)
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 3
+
+        let row = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        control.translatesAutoresizingMaskIntoConstraints = false
+        control.setContentHuggingPriority(.required, for: .horizontal)
+
+        row.addSubview(textStack)
+        row.addSubview(control)
+        NSLayoutConstraint.activate([
+            row.heightAnchor.constraint(greaterThanOrEqualToConstant: subtitle == nil ? 34 : 48),
+
+            textStack.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 0),
+            textStack.trailingAnchor.constraint(lessThanOrEqualTo: control.leadingAnchor, constant: -14),
+            textStack.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+
+            control.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: 0),
+            control.centerYAnchor.constraint(equalTo: row.centerYAnchor)
+        ])
+
+        return row
+    }
+
+    private func makePickerRow(title: String, control: NSView) -> NSView {
+        let label = makeLabel(title, size: 13, weight: .semibold, color: primaryText)
+        let row = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        control.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(label)
+        row.addSubview(control)
+        NSLayoutConstraint.activate([
+            row.heightAnchor.constraint(equalToConstant: 34),
+            label.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+            label.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            control.leadingAnchor.constraint(greaterThanOrEqualTo: label.trailingAnchor, constant: 12),
+            control.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+            control.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            control.widthAnchor.constraint(equalToConstant: 116)
+        ])
+        return row
+    }
+
+    private func makeRiskRow() -> NSView {
+        let icon = NSImageView(image: NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Warning") ?? NSImage())
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .regular)
+        icon.contentTintColor = mutedText
+
+        let label = makeLabel("Heat risk; power recommended", size: 10, weight: .medium, color: mutedText)
+        label.maximumNumberOfLines = 1
+
+        let row = NSStackView(views: [icon, label])
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+        NSLayoutConstraint.activate([
+            row.heightAnchor.constraint(equalToConstant: 18),
+            icon.widthAnchor.constraint(equalToConstant: 11),
+            icon.heightAnchor.constraint(equalToConstant: 11)
+        ])
+        return row
+    }
+
+    private func makeDivider() -> NSView {
+        let line = AppearanceAwareView()
+        line.translatesAutoresizingMaskIntoConstraints = false
+        line.wantsLayer = true
+        line.onAppearanceChange = { line in
+            line.layer?.backgroundColor = adaptiveColor(
+                for: line,
+                light: NSColor(calibratedWhite: 0.35, alpha: 0.16),
+                dark: NSColor(calibratedWhite: 1.0, alpha: 0.12)
+            ).cgColor
+        }
+        line.onAppearanceChange?(line)
+        NSLayoutConstraint.activate([
+            line.heightAnchor.constraint(equalToConstant: 1)
+        ])
+        return line
+    }
+
+    private func makeThinDivider() -> NSView {
+        let wrapper = NSView()
+        wrapper.translatesAutoresizingMaskIntoConstraints = false
+        let line = makeDivider()
+        wrapper.addSubview(line)
+        NSLayoutConstraint.activate([
+            wrapper.heightAnchor.constraint(equalToConstant: 7),
+            line.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
+            line.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
+            line.centerYAnchor.constraint(equalTo: wrapper.centerYAnchor)
+        ])
+        return wrapper
+    }
+
+    private func configureSwitch(_ switchControl: NSSwitch, action: Selector) {
+        switchControl.translatesAutoresizingMaskIntoConstraints = false
+        switchControl.target = self
+        switchControl.action = action
+        switchControl.controlSize = .regular
+    }
+
+    private func configurePopUp(_ popUp: NSPopUpButton, action: Selector) {
+        popUp.translatesAutoresizingMaskIntoConstraints = false
+        popUp.target = self
+        popUp.action = action
+        popUp.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        popUp.controlSize = .regular
+        popUp.bezelStyle = .rounded
+        popUp.isBordered = true
+    }
+
+    private func configureSegmentedControl(_ control: NSSegmentedControl, action: Selector) {
+        control.translatesAutoresizingMaskIntoConstraints = false
+        control.target = self
+        control.action = action
+        control.controlSize = .regular
+        control.segmentStyle = .rounded
+        control.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        control.selectedSegmentBezelColor = .controlAccentColor
+        control.setWidth(52, forSegment: 0)
+        control.setWidth(64, forSegment: 1)
+    }
+}
+
+private final class LookAwayOverlayController {
+    private var windows: [NSWindow] = []
+    private var countdownLabels: [NSTextField] = []
+    private var countdownTimer: Timer?
+    private var remainingSeconds = 0
+
+    var onDismiss: (() -> Void)?
+
+    func show(duration: Int = lookAwayDurationSeconds) {
+        dismiss(notify: false)
+        remainingSeconds = duration
+
+        for screen in NSScreen.screens {
+            let window = NSWindow(
+                contentRect: screen.frame,
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false,
+                screen: screen
+            )
+            window.level = .screenSaver
+            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            window.backgroundColor = .clear
+            window.isOpaque = false
+            window.hasShadow = false
+            window.contentView = makeOverlayView()
+            window.makeKeyAndOrderFront(nil)
+            windows.append(window)
+        }
+
+        updateCountdownLabels()
+        countdownTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.tick()
+        }
+    }
+
+    func dismiss() {
+        dismiss(notify: true)
+    }
+
+    @objc private func skipPressed() {
+        dismiss()
+    }
+
+    private func tick() {
+        remainingSeconds -= 1
+
+        if remainingSeconds <= 0 {
+            dismiss()
+            return
+        }
+
+        updateCountdownLabels()
+    }
+
+    private func dismiss(notify: Bool) {
+        countdownTimer?.invalidate()
+        countdownTimer = nil
+        remainingSeconds = 0
+        countdownLabels.removeAll()
+
+        for window in windows {
+            window.orderOut(nil)
+        }
+        windows.removeAll()
+
+        if notify {
+            onDismiss?()
+        }
+    }
+
+    private func makeOverlayView() -> NSView {
+        let blurView = NSVisualEffectView()
+        blurView.material = .hudWindow
+        blurView.blendingMode = .behindWindow
+        blurView.state = .active
+        blurView.wantsLayer = true
+        blurView.layer?.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: 0.34).cgColor
+
+        let title = makeOverlayLabel("Look away", size: 54, weight: .semibold, color: MonoPalette.text)
+        let body = makeOverlayLabel("30 seconds. Eyes off the screen.", size: 20, weight: .medium, color: MonoPalette.textSecondary)
+        let countdown = makeOverlayLabel("", size: 44, weight: .medium, color: MonoPalette.text)
+        countdownLabels.append(countdown)
+
+        let skipButton = NSButton(title: "Skip", target: self, action: #selector(skipPressed))
+        skipButton.translatesAutoresizingMaskIntoConstraints = false
+        skipButton.isBordered = false
+        skipButton.wantsLayer = true
+        skipButton.layer?.backgroundColor = MonoPalette.control.cgColor
+        skipButton.layer?.borderColor = MonoPalette.line.cgColor
+        skipButton.layer?.borderWidth = 1
+        skipButton.layer?.cornerRadius = 17
+        skipButton.controlSize = .large
+        skipButton.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+        skipButton.attributedTitle = NSAttributedString(
+            string: "Skip",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 15, weight: .semibold),
+                .foregroundColor: MonoPalette.text
+            ]
+        )
+
+        let stack = NSStackView(views: [title, body, countdown, skipButton])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 18
+
+        blurView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: blurView.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: blurView.centerYAnchor),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: blurView.leadingAnchor, constant: 40),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: blurView.trailingAnchor, constant: -40),
+            skipButton.widthAnchor.constraint(equalToConstant: 88)
+        ])
+
+        return blurView
+    }
+
+    private func makeOverlayLabel(_ text: String, size: CGFloat, weight: NSFont.Weight, color: NSColor) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.alignment = .center
+        label.maximumNumberOfLines = 0
+        label.font = NSFont.systemFont(ofSize: size, weight: weight)
+        label.textColor = color
+        label.shadow = {
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.45)
+            shadow.shadowBlurRadius = 18
+            shadow.shadowOffset = NSSize(width: 0, height: -2)
+            return shadow
+        }()
+        return label
+    }
+
+    private func updateCountdownLabels() {
+        let text = "\(max(0, remainingSeconds))"
+        for label in countdownLabels {
+            label.stringValue = text
+        }
+    }
+}
+
+private final class LookAwayReminderController {
+    private let settings: AppSettings
+    private let overlayController = LookAwayOverlayController()
+    private var reminderTimer: Timer?
+    private var isRunning = false
+
+    init(settings: AppSettings) {
+        self.settings = settings
+        overlayController.onDismiss = { [weak self] in
+            self?.scheduleNext()
+        }
+    }
+
+    func start() {
+        reminderTimer?.invalidate()
+        reminderTimer = nil
+
+        guard settings.lookAwayRemindersEnabled else {
+            isRunning = false
+            overlayController.dismiss()
+            return
+        }
+
+        isRunning = true
+        scheduleNext()
+    }
+
+    func stop() {
+        isRunning = false
+        reminderTimer?.invalidate()
+        reminderTimer = nil
+        overlayController.dismiss()
+    }
+
+    func settingsDidChange() {
+        if settings.lookAwayRemindersEnabled {
+            start()
+        } else {
+            stop()
+        }
+    }
+
+    func showNow() {
+        isRunning = settings.lookAwayRemindersEnabled
+        reminderTimer?.invalidate()
+        reminderTimer = nil
+        overlayController.show()
+    }
+
+    private func scheduleNext() {
+        reminderTimer?.invalidate()
+        reminderTimer = nil
+
+        guard settings.lookAwayRemindersEnabled else {
+            return
+        }
+        guard isRunning else {
+            return
+        }
+
+        reminderTimer = Timer.scheduledTimer(withTimeInterval: lookAwayIntervalSeconds, repeats: false) { [weak self] _ in
+            self?.showNow()
+        }
+    }
+}
+
+private struct TerminalCommand {
+    let name: String
+    let minutes: Int?
+    let reason: String
+    let display: Bool?
+}
+
+private final class AwakeController {
+    private var systemAssertion: IOPMAssertionID = 0
+    private var displayAssertion: IOPMAssertionID = 0
+    private var expirationTimer: Timer?
+
+    private(set) var activeUntil: Date?
+    private(set) var keepDisplayAwake = false
+    private(set) var lastError: String?
+    private(set) var reason = "Manual"
+
+    var onChange: (() -> Void)?
+
+    var isActive: Bool {
+        systemAssertion != 0 || displayAssertion != 0
+    }
+
+    func activate(minutes: Int? = nil, reason newReason: String = "Manual", display: Bool? = nil) {
+        deactivate(notify: false)
+
+        reason = newReason.isEmpty ? "Manual" : newReason
+        keepDisplayAwake = display ?? keepDisplayAwake
+        lastError = nil
+
+        let assertionName = "Don't Stop: \(reason)" as CFString
+        var newSystemAssertion: IOPMAssertionID = 0
+        let systemResult = IOPMAssertionCreateWithName(
+            kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+            IOPMAssertionLevel(kIOPMAssertionLevelOn),
+            assertionName,
+            &newSystemAssertion
+        )
+
+        if systemResult == kIOReturnSuccess {
+            systemAssertion = newSystemAssertion
+        } else {
+            lastError = "Could not create system sleep assertion (\(systemResult))."
+        }
+
+        if keepDisplayAwake {
+            var newDisplayAssertion: IOPMAssertionID = 0
+            let displayResult = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                assertionName,
+                &newDisplayAssertion
+            )
+
+            if displayResult == kIOReturnSuccess {
+                displayAssertion = newDisplayAssertion
+            } else {
+                lastError = "Could not create display sleep assertion (\(displayResult))."
+            }
+        }
+
+        if let minutes, minutes > 0 {
+            activeUntil = Date().addingTimeInterval(TimeInterval(minutes * 60))
+            expirationTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(minutes * 60), repeats: false) { [weak self] _ in
+                self?.deactivate()
+            }
+        } else {
+            activeUntil = nil
+        }
+
+        onChange?()
+    }
+
+    func deactivate() {
+        deactivate(notify: true)
+    }
+
+    func setDisplayAwake(_ enabled: Bool) {
+        keepDisplayAwake = enabled
+        if isActive {
+            activate(minutes: remainingMinutes(), reason: reason, display: enabled)
+        } else {
+            onChange?()
+        }
+    }
+
+    private func remainingMinutes() -> Int? {
+        guard let activeUntil else { return nil }
+        return max(1, Int(ceil(activeUntil.timeIntervalSinceNow / 60.0)))
+    }
+
+    private func deactivate(notify: Bool) {
+        expirationTimer?.invalidate()
+        expirationTimer = nil
+        activeUntil = nil
+
+        if systemAssertion != 0 {
+            IOPMAssertionRelease(systemAssertion)
+            systemAssertion = 0
+        }
+
+        if displayAssertion != 0 {
+            IOPMAssertionRelease(displayAssertion)
+            displayAssertion = 0
+        }
+
+        if notify {
+            onChange?()
+        }
+    }
+
+    deinit {
+        deactivate(notify: false)
+    }
+}
+
+private struct SleepTimerSnapshot {
+    let battery: Int?
+    let ac: Int?
+}
+
+private final class LidAssistController {
+    private let directory: URL
+    private let stateURL: URL
+    private let sudoersPath = "/etc/sudoers.d/dont-stop-disablesleep"
+
+    private(set) var lastError: String?
+
+    var isEnabled: Bool {
+        FileManager.default.fileExists(atPath: stateURL.path)
+    }
+
+    var isPasswordlessEnabled: Bool {
+        FileManager.default.fileExists(atPath: sudoersPath)
+    }
+
+    init(directory: URL = applicationSupportDirectory()) {
+        self.directory = directory
+        stateURL = directory.appendingPathComponent("lid-sleep-state", isDirectory: false)
+    }
+
+    func enableWithAdminPrompt() -> Bool {
+        lastError = nil
+
+        guard ensurePasswordlessWithAdminPrompt() else {
+            return false
+        }
+
+        guard setDisableSleep(true, allowPrompt: false) else {
+            return false
+        }
+
+        do {
+            try writeDisableSleepStateIfNeeded()
+            return true
+        } catch {
+            lastError = "Closed-lid state was enabled, but Don't Stop could not save its state: \(error.localizedDescription)"
+            _ = setDisableSleep(false, allowPrompt: false)
+            return false
+        }
+    }
+
+    func restoreWithAdminPrompt() -> Bool {
+        lastError = nil
+
+        let legacySnapshot = readSnapshot()
+
+        if !isPasswordlessEnabled,
+           !ensurePasswordlessWithAdminPrompt() {
+            return false
+        }
+
+        guard setDisableSleep(false, allowPrompt: false) else {
+            return false
+        }
+
+        if let legacySnapshot,
+           (legacySnapshot.battery != nil || legacySnapshot.ac != nil),
+           !restoreLegacySleepTimers(legacySnapshot) {
+            return false
+        }
+
+        try? FileManager.default.removeItem(at: stateURL)
+        return true
+    }
+
+    func restoreWithoutPrompt() {
+        lastError = nil
+        if setDisableSleep(false, allowPrompt: false) {
+            try? FileManager.default.removeItem(at: stateURL)
+        }
+    }
+
+    func enablePasswordlessWithAdminPrompt() -> Bool {
+        lastError = nil
+
+        let user = sudoersEscapedUserName(NSUserName())
+        let rule = "\(user) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 1, /usr/bin/pmset -a disablesleep 0"
+        let command = """
+        set -e
+        tmp="$(/usr/bin/mktemp /tmp/dont-stop-sudoers.XXXXXX)"
+        /usr/bin/printf "%s\\n" \(shellQuoted(rule)) > "$tmp"
+        /usr/sbin/visudo -cf "$tmp"
+        /usr/sbin/chown root:wheel "$tmp"
+        /bin/chmod 0440 "$tmp"
+        /bin/mv "$tmp" \(shellQuoted(sudoersPath))
+        """
+
+        return runAdminShellCommand(command)
+    }
+
+    private func ensurePasswordlessWithAdminPrompt() -> Bool {
+        if isPasswordlessEnabled {
+            return true
+        }
+
+        return enablePasswordlessWithAdminPrompt()
+    }
+
+    private func setDisableSleep(_ enabled: Bool, allowPrompt: Bool) -> Bool {
+        let value = enabled ? "1" : "0"
+        let noPrompt = runProcess("/usr/bin/sudo", arguments: ["-n", "/usr/bin/pmset", "-a", "disablesleep", value])
+        if noPrompt.status == 0 {
+            return true
+        }
+
+        guard allowPrompt else {
+            lastError = noPrompt.output.isEmpty ? "Passwordless pmset access is not installed." : noPrompt.output
+            return false
+        }
+
+        return runAdminShellCommand("/usr/bin/pmset -a disablesleep \(value)")
+    }
+
+    private func writeDisableSleepStateIfNeeded() throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        let text = [
+            "mode=disablesleep",
+            "enabledAt=\(ISO8601DateFormatter().string(from: Date()))"
+        ].joined(separator: "\n") + "\n"
+        if !FileManager.default.fileExists(atPath: stateURL.path) {
+            try text.write(to: stateURL, atomically: true, encoding: .utf8)
+        }
+    }
+
+    private func restoreLegacySleepTimers(_ snapshot: SleepTimerSnapshot) -> Bool {
+        var commands: [String] = []
+        if let battery = snapshot.battery {
+            commands.append("/usr/bin/pmset -b sleep \(battery)")
+        }
+        if let ac = snapshot.ac {
+            commands.append("/usr/bin/pmset -c sleep \(ac)")
+        }
+
+        guard !commands.isEmpty else {
+            lastError = "The saved sleep timer snapshot is empty."
+            return false
+        }
+
+        return runAdminShellCommand(commands.joined(separator: "; "))
+    }
+
+    private func readSnapshot() -> SleepTimerSnapshot? {
+        guard let text = try? String(contentsOf: stateURL, encoding: .utf8) else {
+            return nil
+        }
+
+        var values: [String: String] = [:]
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard let separator = rawLine.firstIndex(of: "=") else {
+                continue
+            }
+            let key = String(rawLine[..<separator])
+            let value = String(rawLine[rawLine.index(after: separator)...])
+            values[key] = value
+        }
+
+        return SleepTimerSnapshot(
+            battery: values["battery"].flatMap(Int.init),
+            ac: values["ac"].flatMap(Int.init)
+        )
+    }
+
+    private func runAdminShellCommand(_ command: String) -> Bool {
+        let script = "do shell script \(appleScriptLiteral(command)) with administrator privileges"
+        let result = runProcess("/usr/bin/osascript", arguments: ["-e", script])
+        if result.status == 0 {
+            return true
+        }
+
+        lastError = result.output.isEmpty ? "The admin command was cancelled or failed." : result.output
+        return false
+    }
+
+    private func sudoersEscapedUserName(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: " ", with: "\\ ")
+            .replacingOccurrences(of: ",", with: "\\,")
+            .replacingOccurrences(of: ":", with: "\\:")
+    }
+
+    private func shellQuoted(_ value: String) -> String {
+        "'\(value.replacingOccurrences(of: "'", with: "'\\''"))'"
+    }
+
+    private func appleScriptLiteral(_ value: String) -> String {
+        let escaped = value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
+    }
+
+    private func runProcess(_ launchPath: String, arguments: [String]) -> (status: Int32, output: String) {
+        let process = Process()
+        let outputPipe = Pipe()
+        let errorPipe = Pipe()
+
+        process.executableURL = URL(fileURLWithPath: launchPath)
+        process.arguments = arguments
+        process.standardOutput = outputPipe
+        process.standardError = errorPipe
+
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch {
+            return (1, error.localizedDescription)
+        }
+
+        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
+        let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+        let output = String(data: outputData + errorData, encoding: .utf8) ?? ""
+        return (process.terminationStatus, output.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+}
+
+private final class StateStore {
+    private let directory: URL
+    private let stateURL: URL
+    private let formatter = ISO8601DateFormatter()
+
+    init(directory: URL = applicationSupportDirectory()) {
+        self.directory = directory
+        stateURL = directory.appendingPathComponent("state.json", isDirectory: false)
+    }
+
+    func write(controller: AwakeController) {
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+            var payload: [String: Any] = [
+                "active": controller.isActive,
+                "reason": controller.reason,
+                "keepDisplayAwake": controller.keepDisplayAwake,
+                "updatedAt": formatter.string(from: Date()),
+                "pid": Int(ProcessInfo.processInfo.processIdentifier)
+            ]
+
+            if let activeUntil = controller.activeUntil {
+                payload["until"] = formatter.string(from: activeUntil)
+            } else {
+                payload["until"] = NSNull()
+            }
+
+            if let lastError = controller.lastError {
+                payload["lastError"] = lastError
+            }
+
+            let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
+            try data.write(to: stateURL, options: .atomic)
+        } catch {
+            NSLog("Don't Stop state write failed: \(error.localizedDescription)")
+        }
+    }
+}
+
+private final class CommandInbox {
+    private let directory: URL
+    private var timer: Timer?
+
+    var onCommand: ((TerminalCommand) -> Void)?
+
+    init(directory: URL = applicationSupportDirectory().appendingPathComponent("commands", isDirectory: true)) {
+        self.directory = directory
+    }
+
+    func start() {
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            NSLog("Don't Stop command directory failed: \(error.localizedDescription)")
+        }
+
+        processPendingCommands()
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.processPendingCommands()
+        }
+    }
+
+    private func processPendingCommands() {
+        let fileManager = FileManager.default
+
+        guard let files = try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+
+        for file in files.filter({ $0.pathExtension == "command" }).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            if let command = parseCommand(at: file) {
+                onCommand?(command)
+            }
+            try? fileManager.removeItem(at: file)
+        }
+    }
+
+    private func parseCommand(at file: URL) -> TerminalCommand? {
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else {
+            return nil
+        }
+
+        var values: [String: String] = [:]
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard let separator = rawLine.firstIndex(of: "=") else {
+                continue
+            }
+            let key = String(rawLine[..<separator])
+            let value = String(rawLine[rawLine.index(after: separator)...])
+            values[key] = value
+        }
+
+        guard let name = values["command"], !name.isEmpty else {
+            return nil
+        }
+
+        let reason: String
+        if let base64Reason = values["reasonBase64"],
+           let data = Data(base64Encoded: base64Reason),
+           let decodedReason = String(data: data, encoding: .utf8) {
+            reason = decodedReason
+        } else {
+            reason = values["reason"] ?? "Terminal"
+        }
+
+        let display: Bool?
+        switch values["display"] {
+        case "1", "true", "yes":
+            display = true
+        case "0", "false", "no":
+            display = false
+        default:
+            display = nil
+        }
+
+        return TerminalCommand(
+            name: name.lowercased(),
+            minutes: values["minutes"].flatMap(Int.init),
+            reason: reason,
+            display: display
+        )
+    }
+}
+
+private final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let settings = AppSettings()
+    private lazy var lookAwayReminderController = LookAwayReminderController(settings: settings)
+    private let awakeController = AwakeController()
+    private let lidAssistController = LidAssistController()
+    private let stateStore = StateStore()
+    private let commandInbox = CommandInbox()
+    private var statusItem: NSStatusItem?
+    private var menuRefreshTimer: Timer?
+    private var sleepObserver: NSObjectProtocol?
+    private var welcomeWindowController: WelcomeWindowController?
+    private var transientStatusMenu: NSMenu?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        NSApp.applicationIconImage = AppIconFactory.icon(size: 512)
+
+        awakeController.onChange = { [weak self] in
+            guard let self else { return }
+            self.stateStore.write(controller: self.awakeController)
+            self.rebuildMenu()
+            self.welcomeWindowController?.refresh(awakeActive: self.awakeController.isActive)
+        }
+
+        commandInbox.onCommand = { [weak self] command in
+            self?.apply(command: command)
+        }
+
+        NSAppleEventManager.shared().setEventHandler(
+            self,
+            andSelector: #selector(handleGetURLEvent(_:withReplyEvent:)),
+            forEventClass: AEEventClass(kInternetEventClass),
+            andEventID: AEEventID(kAEGetURL)
+        )
+
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem?.button {
+            button.toolTip = "Don't Stop is ready"
+            button.setAccessibilityLabel("Don't Stop")
+            button.target = self
+            button.action = #selector(statusItemClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+
+        installSleepObserver()
+
+        stateStore.write(controller: awakeController)
+
+        rebuildMenu()
+        commandInbox.start()
+        lookAwayReminderController.start()
+
+        menuRefreshTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            self?.rebuildMenu()
+        }
+
+        if settings.showWelcomeOnLaunch {
+            showWelcomeWindow()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+        }
+        lookAwayReminderController.stop()
+        awakeController.deactivate()
+        lidAssistController.restoreWithoutPrompt()
+        stateStore.write(controller: awakeController)
+    }
+
+    @objc private func toggleHigh() {
+        if awakeController.isActive {
+            awakeController.deactivate()
+        } else {
+            awakeController.activate(minutes: settings.defaultDurationMinutes, reason: "Menu")
+        }
+    }
+
+    @objc private func startForOneHour() {
+        awakeController.activate(minutes: 60, reason: "Menu")
+    }
+
+    @objc private func startForFourHours() {
+        awakeController.activate(minutes: 240, reason: "Menu")
+    }
+
+    @objc private func toggleDisplayAwake() {
+        awakeController.setDisplayAwake(!awakeController.keepDisplayAwake)
+    }
+
+    @objc private func toggleLidAssist() {
+        setLidAssist(!lidAssistController.isEnabled, requireConfirmation: true)
+    }
+
+    private func setLidAssist(_ enabled: Bool, requireConfirmation: Bool) {
+        if enabled == lidAssistController.isEnabled {
+            welcomeWindowController?.refresh(awakeActive: awakeController.isActive)
+            rebuildMenu()
+            return
+        }
+
+        if lidAssistController.isEnabled {
+            if !lidAssistController.restoreWithAdminPrompt() {
+                showLidAssistError()
+            }
+            welcomeWindowController?.refresh(awakeActive: awakeController.isActive)
+            rebuildMenu()
+            return
+        }
+
+        if requireConfirmation && !confirmLidAssist() {
+            welcomeWindowController?.refresh(awakeActive: awakeController.isActive)
+            return
+        }
+
+        if lidAssistController.enableWithAdminPrompt() {
+            if !awakeController.isActive {
+                awakeController.activate(minutes: settings.defaultDurationMinutes, reason: "Lid-Closed Running")
+            }
+        } else {
+            showLidAssistError()
+        }
+
+        welcomeWindowController?.refresh(awakeActive: awakeController.isActive)
+        rebuildMenu()
+    }
+
+    @objc private func showWelcomeWindowFromMenu() {
+        showWelcomeWindow()
+    }
+
+    @objc private func toggleLookAwayReminder() {
+        settings.lookAwayRemindersEnabled.toggle()
+        lookAwayReminderController.settingsDidChange()
+        welcomeWindowController?.refresh()
+        rebuildMenu()
+    }
+
+    @objc private func showLookAwayBreakNow() {
+        settings.lookAwayRemindersEnabled = true
+        lookAwayReminderController.showNow()
+        welcomeWindowController?.refresh()
+        rebuildMenu()
+    }
+
+    @objc private func quit() {
+        if lidAssistController.isEnabled,
+           !lidAssistController.restoreWithAdminPrompt() {
+            showLidAssistError()
+            return
+        }
+        NSApp.terminate(nil)
+    }
+
+    @objc private func statusItemClicked(_ sender: Any?) {
+        guard let event = NSApp.currentEvent else {
+            return
+        }
+
+        if event.type == .rightMouseUp || event.modifierFlags.contains(.command) {
+            showStatusMenu()
+            return
+        }
+
+        toggleWelcomeWindowFromStatusItem()
+    }
+
+    @objc private func handleGetURLEvent(_ event: NSAppleEventDescriptor, withReplyEvent replyEvent: NSAppleEventDescriptor) {
+        guard let urlString = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue,
+              let url = URL(string: urlString) else {
+            return
+        }
+
+        apply(url: url)
+    }
+
+    private func rebuildMenu() {
+        guard let button = statusItem?.button else {
+            return
+        }
+
+        button.image = statusBarIcon(active: awakeController.isActive)
+        button.imagePosition = .imageLeading
+        button.imageScaling = .scaleProportionallyDown
+        button.attributedTitle = statusBarTitle(text: statusBarText())
+        if lidAssistController.isEnabled {
+            button.toolTip = "Don't Stop is keeping this Mac awake with lid running"
+        } else {
+            button.toolTip = awakeController.isActive
+                ? "Don't Stop is keeping this Mac awake"
+                : "Don't Stop is ready"
+        }
+    }
+
+    private func statusBarText() -> String {
+        if lidAssistController.isEnabled {
+            return "Lid"
+        }
+
+        return awakeController.isActive ? "Awake" : "Off"
+    }
+
+    private func statusBarIcon(active: Bool) -> NSImage {
+        let image = NSImage(systemSymbolName: "laptopcomputer", accessibilityDescription: "MacBook") ?? AppIconFactory.menuBarIcon(active: active)
+        image.size = NSSize(width: 17, height: 14)
+        image.isTemplate = true
+        return image
+    }
+
+    private func statusBarTitle(text: String) -> NSAttributedString {
+        NSAttributedString(
+            string: " \(text) ",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+                .foregroundColor: NSColor.labelColor
+            ]
+        )
+    }
+
+    private func makeMenu() -> NSMenu {
+        let menu = NSMenu()
+
+        let statusTitle: String
+        if lidAssistController.isEnabled {
+            statusTitle = "Status: Keeping Mac Awake, Lid Running"
+        } else {
+            statusTitle = awakeController.isActive ? "Status: Keeping Mac Awake" : "Status: Ready"
+        }
+        let status = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
+        status.isEnabled = false
+        menu.addItem(status)
+
+        if awakeController.isActive {
+            let reason = NSMenuItem(title: "Started by: \(awakeController.reason)", action: nil, keyEquivalent: "")
+            reason.isEnabled = false
+            menu.addItem(reason)
+
+            if let activeUntil = awakeController.activeUntil {
+                let remaining = NSMenuItem(title: "Remaining: \(remainingText(until: activeUntil))", action: nil, keyEquivalent: "")
+                remaining.isEnabled = false
+                menu.addItem(remaining)
+            }
+        }
+
+        if let lastError = awakeController.lastError {
+            let error = NSMenuItem(title: lastError, action: nil, keyEquivalent: "")
+            error.isEnabled = false
+            menu.addItem(error)
+        }
+
+        if let lidError = lidAssistController.lastError {
+            let error = NSMenuItem(title: "Lid-Closed Running: \(lidError)", action: nil, keyEquivalent: "")
+            error.isEnabled = false
+            menu.addItem(error)
+        }
+
+        menu.addItem(NSMenuItem.separator())
+
+        let defaultDuration = NSMenuItem(title: "Default Duration: \(DurationOptions.title(for: settings.defaultDurationMinutes))", action: nil, keyEquivalent: "")
+        defaultDuration.isEnabled = false
+        menu.addItem(defaultDuration)
+
+        let toggle = NSMenuItem(
+            title: awakeController.isActive ? "Allow Sleep" : "Keep Mac Awake",
+            action: #selector(toggleHigh),
+            keyEquivalent: ""
+        )
+        toggle.target = self
+        menu.addItem(toggle)
+
+        let oneHour = NSMenuItem(title: "Keep Awake for 1 Hour", action: #selector(startForOneHour), keyEquivalent: "")
+        oneHour.target = self
+        menu.addItem(oneHour)
+
+        let fourHours = NSMenuItem(title: "Keep Awake for 4 Hours", action: #selector(startForFourHours), keyEquivalent: "")
+        fourHours.target = self
+        menu.addItem(fourHours)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let displayAwake = NSMenuItem(title: "Keep Display Awake", action: #selector(toggleDisplayAwake), keyEquivalent: "")
+        displayAwake.target = self
+        displayAwake.state = awakeController.keepDisplayAwake ? .on : .off
+        menu.addItem(displayAwake)
+
+        let lidAssist = NSMenuItem(
+            title: lidAssistController.isEnabled ? "Turn Off Lid-Closed Running..." : "Run With Lid Closed...",
+            action: #selector(toggleLidAssist),
+            keyEquivalent: ""
+        )
+        lidAssist.target = self
+        lidAssist.state = lidAssistController.isEnabled ? .on : .off
+        menu.addItem(lidAssist)
+
+        let lookAway = NSMenuItem(title: "Look-Away Reminder", action: #selector(toggleLookAwayReminder), keyEquivalent: "")
+        lookAway.target = self
+        lookAway.state = settings.lookAwayRemindersEnabled ? .on : .off
+        menu.addItem(lookAway)
+
+        let lookAwayNow = NSMenuItem(title: "Start Look-Away Break Now", action: #selector(showLookAwayBreakNow), keyEquivalent: "")
+        lookAwayNow.target = self
+        menu.addItem(lookAwayNow)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let welcome = NSMenuItem(title: "Settings...", action: #selector(showWelcomeWindowFromMenu), keyEquivalent: ",")
+        welcome.target = self
+        menu.addItem(welcome)
+
+        let quit = NSMenuItem(title: "Quit Don't Stop", action: #selector(quit), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
+
+        return menu
+    }
+
+    private func apply(command: TerminalCommand) {
+        switch command.name {
+        case "on", "start", "high", "activate":
+            awakeController.activate(minutes: command.minutes, reason: command.reason, display: command.display)
+        case "off", "stop", "low", "deactivate":
+            awakeController.deactivate()
+        case "toggle":
+            if awakeController.isActive {
+                awakeController.deactivate()
+            } else {
+                awakeController.activate(minutes: command.minutes, reason: command.reason, display: command.display)
+            }
+        case "status":
+            stateStore.write(controller: awakeController)
+        default:
+            NSLog("Don't Stop ignored unknown command: \(command.name)")
+        }
+    }
+
+    private func apply(url: URL) {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return
+        }
+
+        var query: [String: String] = [:]
+        for item in components.queryItems ?? [] {
+            query[item.name] = item.value ?? ""
+        }
+
+        let rawCommand = components.host?.isEmpty == false
+            ? components.host!
+            : components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let commandName = rawCommand.lowercased()
+
+        if ["settings", "preferences", "panel"].contains(commandName) {
+            showWelcomeWindow()
+            return
+        }
+
+        switch commandName {
+        case "display-on", "screen-on":
+            awakeController.setDisplayAwake(true)
+            rebuildMenu()
+            welcomeWindowController?.refresh(awakeActive: awakeController.isActive)
+            return
+        case "display-off", "screen-off":
+            awakeController.setDisplayAwake(false)
+            rebuildMenu()
+            welcomeWindowController?.refresh(awakeActive: awakeController.isActive)
+            return
+        case "display-toggle", "screen-toggle":
+            awakeController.setDisplayAwake(!awakeController.keepDisplayAwake)
+            rebuildMenu()
+            welcomeWindowController?.refresh(awakeActive: awakeController.isActive)
+            return
+        case "lid-on", "lid-enable":
+            setLidAssist(true, requireConfirmation: false)
+            return
+        case "lid-off", "lid-disable":
+            setLidAssist(false, requireConfirmation: false)
+            return
+        case "lid-toggle":
+            setLidAssist(!lidAssistController.isEnabled, requireConfirmation: false)
+            return
+        default:
+            break
+        }
+
+        let display: Bool?
+        switch query["display"]?.lowercased() {
+        case "1", "true", "yes":
+            display = true
+        case "0", "false", "no":
+            display = false
+        default:
+            display = nil
+        }
+
+        let command = TerminalCommand(
+            name: commandName,
+            minutes: query["minutes"].flatMap(Int.init),
+            reason: query["reason"] ?? "URL",
+            display: display
+        )
+        apply(command: command)
+    }
+
+    private func remainingText(until: Date) -> String {
+        let seconds = max(0, Int(until.timeIntervalSinceNow.rounded()))
+        let hours = seconds / 3600
+        let minutes = (seconds % 3600) / 60
+
+        if hours > 0 {
+            return "\(hours)h \(minutes)m"
+        }
+
+        return "\(max(1, minutes))m"
+    }
+
+    private func showWelcomeWindow() {
+        if welcomeWindowController == nil {
+            let controller = WelcomeWindowController(settings: settings)
+            controller.onToggleAwake = { [weak self] in
+                self?.toggleHigh()
+            }
+            controller.onToggleLidAssist = { [weak self] in
+                self?.toggleLidAssist()
+            }
+            controller.onDisplayPolicyChanged = { [weak self] enabled in
+                self?.awakeController.setDisplayAwake(enabled)
+            }
+            controller.onSettingsChanged = { [weak self] in
+                guard let self else { return }
+                self.lookAwayReminderController.settingsDidChange()
+                self.rebuildMenu()
+            }
+            controller.isLidAssistEnabledProvider = { [weak self] in
+                self?.lidAssistController.isEnabled ?? false
+            }
+            controller.isDisplayAwakeProvider = { [weak self] in
+                self?.awakeController.keepDisplayAwake ?? false
+            }
+            welcomeWindowController = controller
+        }
+
+        welcomeWindowController?.refresh(awakeActive: awakeController.isActive)
+        welcomeWindowController?.showWindow(nil)
+        positionWelcomeWindowUnderStatusItem()
+        welcomeWindowController?.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func toggleWelcomeWindowFromStatusItem() {
+        if welcomeWindowController?.window?.isVisible == true {
+            welcomeWindowController?.close()
+            return
+        }
+
+        showWelcomeWindow()
+    }
+
+    private func positionWelcomeWindowUnderStatusItem() {
+        guard let window = welcomeWindowController?.window,
+              let button = statusItem?.button,
+              let buttonWindow = button.window else {
+            welcomeWindowController?.window?.center()
+            return
+        }
+
+        let buttonRectInWindow = button.convert(button.bounds, to: nil)
+        let buttonRectOnScreen = buttonWindow.convertToScreen(buttonRectInWindow)
+        let screen = buttonWindow.screen ?? NSScreen.main
+        let visibleFrame = screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let size = window.frame.size
+        let padding: CGFloat = 8
+
+        var originX = buttonRectOnScreen.midX - (size.width / 2)
+        originX = max(visibleFrame.minX + padding, min(originX, visibleFrame.maxX - size.width - padding))
+
+        var originY = buttonRectOnScreen.minY - size.height - padding
+        if originY < visibleFrame.minY + padding {
+            originY = buttonRectOnScreen.maxY + padding
+        }
+
+        window.setFrameOrigin(NSPoint(x: originX, y: originY))
+    }
+
+    private func showStatusMenu() {
+        guard let button = statusItem?.button else {
+            return
+        }
+
+        transientStatusMenu = makeMenu()
+        transientStatusMenu?.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
+        transientStatusMenu = nil
+    }
+
+    private func confirmLidAssist() -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Run with the lid closed?"
+        alert.informativeText = "Don't Stop will ask for admin permission once, install a scoped rule for the two lid commands, then switch lid mode without asking again. Keep the Mac on a hard surface with airflow."
+        alert.addButton(withTitle: "Turn On")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private func showLidAssistError() {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Lid-closed running failed"
+        alert.informativeText = lidAssistController.lastError ?? "The pmset command was cancelled or failed."
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
+    private func installSleepObserver() {
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.settings.deactivateOnSleep else {
+                return
+            }
+            self.awakeController.deactivate()
+        }
+    }
+}
+
+private let app = NSApplication.shared
+private let delegate = AppDelegate()
+app.delegate = delegate
+app.run()

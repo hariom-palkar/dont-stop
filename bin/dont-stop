@@ -1,0 +1,370 @@
+#!/bin/zsh
+set -euo pipefail
+
+APP_NAME="Don't Stop.app"
+SCRIPT_DIR="${0:A:h}"
+DEFAULT_APP="${SCRIPT_DIR:h}/build/${APP_NAME}"
+APP_PATH="${DONT_STOP_APP:-$DEFAULT_APP}"
+SUPPORT_DIR="${HOME}/Library/Application Support/DontStop"
+COMMAND_DIR="${SUPPORT_DIR}/commands"
+STATE_FILE="${SUPPORT_DIR}/state.json"
+LID_STATE_FILE="${SUPPORT_DIR}/lid-sleep-state"
+
+usage() {
+  /bin/cat <<'EOF'
+Usage:
+  dont-stop on [--minutes N] [--reason TEXT] [--display|--no-display] [--lid]
+  dont-stop off
+  dont-stop toggle [--minutes N] [--reason TEXT]
+  dont-stop run [--reason TEXT] [--display|--no-display] [--lid] -- COMMAND [ARGS...]
+  dont-stop lid on|off|status
+  dont-stop status
+
+Examples:
+  dont-stop on --minutes 180 --reason codex
+  dont-stop run --reason claude -- claude
+  dont-stop run --lid -- codex
+  dont-stop run -- codex
+  dont-stop lid on
+  dont-stop lid off
+  dont-stop off
+
+Set DONT_STOP_APP=/path/to/Don't\ Stop.app if the app is not in build/.
+EOF
+}
+
+resolve_app() {
+  if [[ -d "$APP_PATH" ]]; then
+    /usr/bin/printf "%s" "$APP_PATH"
+    return 0
+  fi
+
+  if [[ -d "/Applications/${APP_NAME}" ]]; then
+    /usr/bin/printf "%s" "/Applications/${APP_NAME}"
+    return 0
+  fi
+
+  if [[ -d "${HOME}/Applications/${APP_NAME}" ]]; then
+    /usr/bin/printf "%s" "${HOME}/Applications/${APP_NAME}"
+    return 0
+  fi
+
+  /usr/bin/printf "Don't Stop.app was not found. Run 'make build' first, or set DONT_STOP_APP.\n" >&2
+  return 1
+}
+
+ensure_app_running() {
+  local app
+  app="$(resolve_app)"
+  /usr/bin/open -gj "$app"
+}
+
+base64_reason() {
+  /usr/bin/printf "%s" "$1" | /usr/bin/base64 | /usr/bin/tr -d '\n'
+}
+
+send_command() {
+  local command="$1"
+  local minutes="$2"
+  local reason="$3"
+  local display="$4"
+  local id
+  local file
+
+  /bin/mkdir -p "$COMMAND_DIR"
+  id="$(/bin/date +%Y%m%d%H%M%S)-$$-${RANDOM}"
+  file="${COMMAND_DIR}/${id}.command"
+
+  {
+    /usr/bin/printf "command=%s\n" "$command"
+    if [[ -n "$minutes" ]]; then
+      /usr/bin/printf "minutes=%s\n" "$minutes"
+    fi
+    if [[ -n "$display" ]]; then
+      /usr/bin/printf "display=%s\n" "$display"
+    fi
+    /usr/bin/printf "reasonBase64=%s\n" "$(base64_reason "$reason")"
+  } > "$file"
+
+  ensure_app_running
+}
+
+read_current_sleep_timers() {
+  local section=""
+  current_battery_sleep=""
+  current_ac_sleep=""
+
+  while IFS= read -r line; do
+    case "$line" in
+      "Battery Power:"*)
+        section="battery"
+        ;;
+      "AC Power:"*)
+        section="ac"
+        ;;
+      *)
+        if [[ "$line" =~ '^[[:space:]]*sleep[[:space:]]+([0-9]+)' ]]; then
+          case "$section" in
+            battery) current_battery_sleep="${match[1]}" ;;
+            ac) current_ac_sleep="${match[1]}" ;;
+          esac
+        fi
+        ;;
+    esac
+  done < <(/usr/bin/pmset -g custom)
+}
+
+save_lid_snapshot_if_needed() {
+  /bin/mkdir -p "$SUPPORT_DIR"
+
+  if [[ -f "$LID_STATE_FILE" ]]; then
+    return 0
+  fi
+
+  {
+    /usr/bin/printf "mode=disablesleep\n"
+    /usr/bin/printf "enabledAt=%s\n" "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } > "$LID_STATE_FILE"
+}
+
+saved_lid_value() {
+  local key="$1"
+  if [[ ! -f "$LID_STATE_FILE" ]]; then
+    return 1
+  fi
+  /usr/bin/awk -F= -v key="$key" '$1 == key { print $2; exit }' "$LID_STATE_FILE"
+}
+
+enable_lid_assist() {
+  save_lid_snapshot_if_needed
+  /usr/bin/printf "Lid-closed running needs admin permission to run: sudo pmset -a disablesleep 1\n" >&2
+  /usr/bin/sudo /usr/bin/pmset -a disablesleep 1
+  /usr/bin/printf "Lid-closed running is on. Keep the Mac on a hard surface with airflow.\n"
+}
+
+restore_lid_assist() {
+  local battery_sleep
+  local ac_sleep
+
+  if [[ ! -f "$LID_STATE_FILE" ]]; then
+    /usr/bin/printf "No lid-closed running marker found. Nothing to restore.\n" >&2
+    return 1
+  fi
+
+  battery_sleep="$(saved_lid_value battery || true)"
+  ac_sleep="$(saved_lid_value ac || true)"
+
+  /usr/bin/printf "Turning off lid-closed running. Admin permission may be required.\n" >&2
+  /usr/bin/sudo /usr/bin/pmset -a disablesleep 0
+
+  if [[ -n "$battery_sleep" || -n "$ac_sleep" ]]; then
+    /usr/bin/printf "Restoring legacy saved sleep timers.\n" >&2
+  fi
+  if [[ -n "$battery_sleep" ]]; then
+    /usr/bin/sudo /usr/bin/pmset -b sleep "$battery_sleep"
+  fi
+  if [[ -n "$ac_sleep" ]]; then
+    /usr/bin/sudo /usr/bin/pmset -c sleep "$ac_sleep"
+  fi
+
+  /bin/rm -f "$LID_STATE_FILE"
+  /usr/bin/printf "Lid-closed running is off.\n"
+}
+
+print_lid_status() {
+  read_current_sleep_timers
+  /usr/bin/printf "Current sleep timers: battery=%s ac=%s\n" "${current_battery_sleep:-unknown}" "${current_ac_sleep:-unknown}"
+  if [[ -f "$LID_STATE_FILE" ]]; then
+    /usr/bin/printf "Lid-closed running marker: %s\n" "$LID_STATE_FILE"
+  else
+    /usr/bin/printf "Lid-closed running marker: none\n"
+  fi
+}
+
+parse_options() {
+  minutes=""
+  reason="Terminal"
+  display=""
+  lid=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --minutes|-m)
+        [[ $# -ge 2 ]] || { /usr/bin/printf "Missing value for %s\n" "$1" >&2; return 2; }
+        minutes="$2"
+        shift 2
+        ;;
+      --reason|-r)
+        [[ $# -ge 2 ]] || { /usr/bin/printf "Missing value for %s\n" "$1" >&2; return 2; }
+        reason="$2"
+        shift 2
+        ;;
+      --display)
+        display="1"
+        shift
+        ;;
+      --no-display)
+        display="0"
+        shift
+        ;;
+      --lid)
+        lid="1"
+        shift
+        ;;
+      --)
+        shift
+        break
+        ;;
+      *)
+        /usr/bin/printf "Unknown option: %s\n" "$1" >&2
+        return 2
+        ;;
+    esac
+  done
+
+  return 0
+}
+
+command="${1:-help}"
+if [[ $# -gt 0 ]]; then
+  shift
+fi
+
+case "$command" in
+  on|start|high|activate)
+    parse_options "$@"
+    if [[ "${lid:-}" == "1" ]]; then
+      enable_lid_assist
+    fi
+    send_command "on" "$minutes" "$reason" "$display"
+    /usr/bin/printf "Don't Stop is keeping this Mac awake"
+    if [[ -n "$minutes" ]]; then
+      /usr/bin/printf " for %s minutes" "$minutes"
+    fi
+    /usr/bin/printf ".\n"
+    ;;
+
+  off|stop|low|deactivate)
+    send_command "off" "" "Terminal" ""
+    /usr/bin/printf "Don't Stop stopped. This Mac can sleep normally.\n"
+    ;;
+
+  toggle)
+    parse_options "$@"
+    send_command "toggle" "$minutes" "$reason" "$display"
+    /usr/bin/printf "Don't Stop toggle sent.\n"
+    ;;
+
+  run)
+    minutes=""
+    reason="Terminal"
+    display=""
+    lid=""
+    restore_lid_on_cleanup="0"
+
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --reason|-r)
+          [[ $# -ge 2 ]] || { /usr/bin/printf "Missing value for %s\n" "$1" >&2; exit 2; }
+          reason="$2"
+          shift 2
+          ;;
+        --display)
+          display="1"
+          shift
+          ;;
+        --no-display)
+          display="0"
+          shift
+          ;;
+        --lid)
+          lid="1"
+          shift
+          ;;
+        --)
+          shift
+          break
+          ;;
+        *)
+          break
+          ;;
+      esac
+    done
+
+    if [[ $# -eq 0 ]]; then
+      usage >&2
+      exit 2
+    fi
+
+    if [[ "$reason" == "Terminal" ]]; then
+      reason="session: $*"
+    fi
+
+    if [[ "$lid" == "1" ]]; then
+      if [[ ! -f "$LID_STATE_FILE" ]]; then
+        restore_lid_on_cleanup="1"
+      fi
+      enable_lid_assist
+    fi
+
+    send_command "on" "" "$reason" "$display"
+    /usr/bin/printf "Don't Stop is keeping this Mac awake for: %s\n" "$*"
+
+    cleanup() {
+      send_command "off" "" "session ended" "" >/dev/null 2>&1 || true
+      if [[ "$restore_lid_on_cleanup" == "1" ]]; then
+        restore_lid_assist >/dev/null 2>&1 || true
+      fi
+    }
+    trap cleanup EXIT INT TERM
+
+    set +e
+    "$@"
+    exit_code=$?
+    set -e
+
+    trap - EXIT INT TERM
+    cleanup
+    /usr/bin/printf "Session ended. Don't Stop stopped.\n"
+    exit "$exit_code"
+    ;;
+
+  lid)
+    subcommand="${1:-status}"
+    case "$subcommand" in
+      on|enable|start)
+        enable_lid_assist
+        ;;
+      off|disable|stop|restore)
+        restore_lid_assist
+        ;;
+      status)
+        print_lid_status
+        ;;
+      *)
+        /usr/bin/printf "Unknown lid command: %s\n" "$subcommand" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+    ;;
+
+  status)
+    if [[ -f "$STATE_FILE" ]]; then
+      /bin/cat "$STATE_FILE"
+      /usr/bin/printf "\n"
+    else
+      /usr/bin/printf "No Don't Stop status has been written yet. Start the app once with 'make run'.\n"
+    fi
+    ;;
+
+  help|-h|--help)
+    usage
+    ;;
+
+  *)
+    /usr/bin/printf "Unknown command: %s\n" "$command" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
