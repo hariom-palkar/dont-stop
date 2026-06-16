@@ -47,6 +47,12 @@ security find-identity -v -p codesigning
 
 This Mac currently has an `Apple Development` identity, but no `Developer ID Application` identity. Public no-warning distribution needs a Developer ID certificate from the Apple Developer Program plus a notarytool profile.
 
+Official Apple references:
+
+- [Notarizing macOS software before distribution](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+- [Customizing the notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
+- [Resolving common notarization issues](https://developer.apple.com/documentation/security/resolving-common-notarization-issues)
+
 ## Public Launch
 
 GitHub publishing should target `hariom-palkar/dont-stop`.
