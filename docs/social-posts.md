@@ -2,6 +2,8 @@
 
 Use this as a ready-to-post bank for X/Twitter. Keep replying to the first post during the 24-hour build sequence so the story compounds.
 
+For the image-led version, use [live-build-thread.md](live-build-thread.md). It maps each post to the screenshots in [launch-assets](launch-assets/README.md) and marks internal-only images that should not be posted publicly.
+
 Replace placeholders before launch:
 
 ```text

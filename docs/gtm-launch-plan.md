@@ -100,6 +100,12 @@ If notarization is not ready, ship only to a small test group and label the buil
 Repo name:
 
 ```text
+hariom-palkar/dont-stop
+```
+
+Repository slug:
+
+```text
 dont-stop
 ```
 
@@ -120,6 +126,7 @@ Pinned repo setup:
 - Pin the repo on your GitHub profile.
 - Use a clean README hero: product name, one-liner, screenshot, download link.
 - Put the DMG under GitHub Releases, not as a random file attachment elsewhere.
+- Follow [github-publishing-plan.md](github-publishing-plan.md) for repo creation, commit sequencing, and release commands.
 - Add `docs/distribution.md` for install trust and notarization details.
 - Add `docs/agent-setup.md` for Codex and Claude setup.
 - Add issue templates for bug reports and feature requests.
@@ -127,6 +134,9 @@ Pinned repo setup:
 ## 24-Hour Build-In-Public Sequence
 
 Use one thread and keep replying to it. Each update should have one screenshot, photo, or short video when possible.
+
+Use [live-build-thread.md](live-build-thread.md) for the image-led posting version that maps each update to the screenshots in [launch-assets](launch-assets/README.md).
+Use [build-receipts.md](build-receipts.md) for the real product decisions from the chat, translated into public-safe story beats.
 
 | Time | Post Type | Goal | Visual |
 | --- | --- | --- | --- |

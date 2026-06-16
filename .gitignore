@@ -2,3 +2,4 @@ build/
 dist/
 .build/
 .DS_Store
+docs/launch-assets/private/
