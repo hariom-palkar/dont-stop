@@ -9,6 +9,9 @@ SUPPORT_DIR="${HOME}/Library/Application Support/DontStop"
 COMMAND_DIR="${SUPPORT_DIR}/commands"
 STATE_FILE="${SUPPORT_DIR}/state.json"
 LID_STATE_FILE="${SUPPORT_DIR}/lid-sleep-state"
+PMSET="/usr/bin/pmset"
+SUDO="/usr/bin/sudo"
+SUDOERS_PATH="/etc/sudoers.d/dont-stop-disablesleep"
 
 usage() {
   /bin/cat <<'EOF'
@@ -18,6 +21,7 @@ Usage:
   dont-stop toggle [--minutes N] [--reason TEXT]
   dont-stop run [--reason TEXT] [--display|--no-display] [--lid] -- COMMAND [ARGS...]
   dont-stop lid on|off|status
+  dont-stop permission install|reset|status
   dont-stop status
 
 Examples:
@@ -27,6 +31,7 @@ Examples:
   dont-stop run -- codex
   dont-stop lid on
   dont-stop lid off
+  dont-stop permission install
   dont-stop off
 
 Set DONT_STOP_APP=/path/to/Don't\ Stop.app if the app is not in build/.
@@ -61,6 +66,80 @@ ensure_app_running() {
 
 base64_reason() {
   /usr/bin/printf "%s" "$1" | /usr/bin/base64 | /usr/bin/tr -d '\n'
+}
+
+shell_quote() {
+  local value="$1"
+  /usr/bin/printf "'%s'" "${value//\'/\'\\\'\'}"
+}
+
+apple_script_literal() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  /usr/bin/printf "\"%s\"" "$value"
+}
+
+run_admin_shell_command() {
+  local command="$1"
+  local literal
+  literal="$(apple_script_literal "$command")"
+  /usr/bin/osascript -e "do shell script ${literal} with administrator privileges"
+}
+
+sudoers_escaped_user_name() {
+  /usr/bin/printf "%s" "$1" | /usr/bin/sed -e 's/[\\ ,:=@]/\\&/g'
+}
+
+sudoers_rule() {
+  local user
+  user="$(sudoers_escaped_user_name "${USER}")"
+  /usr/bin/printf "%s ALL=(root) NOPASSWD: %s -a disablesleep 1, %s -a disablesleep 0" "$user" "$PMSET" "$PMSET"
+}
+
+install_passwordless_lid_assist() {
+  local rule
+  local command
+  rule="$(sudoers_rule)"
+  command=$(/bin/cat <<EOF
+set -e
+tmp="\$(/usr/bin/mktemp /tmp/dont-stop-sudoers.XXXXXX)"
+/usr/bin/printf "%s\\n" $(shell_quote "$rule") > "\$tmp"
+/usr/sbin/visudo -cf "\$tmp"
+/usr/sbin/chown root:wheel "\$tmp"
+/bin/chmod 0440 "\$tmp"
+/bin/mv "\$tmp" $(shell_quote "$SUDOERS_PATH")
+EOF
+)
+  run_admin_shell_command "$command"
+}
+
+reset_passwordless_lid_assist() {
+  run_admin_shell_command "/bin/rm -f $(shell_quote "$SUDOERS_PATH")"
+}
+
+ensure_passwordless_lid_assist() {
+  if [[ -f "$SUDOERS_PATH" ]]; then
+    return 0
+  fi
+
+  /usr/bin/printf "Installing one-time scoped lid permission for exactly these commands:\n  %s\n  %s\n" \
+    "$PMSET -a disablesleep 1" \
+    "$PMSET -a disablesleep 0" >&2
+  install_passwordless_lid_assist
+}
+
+set_disable_sleep() {
+  local enabled="$1"
+  local value="0"
+  [[ "$enabled" == "1" ]] && value="1"
+
+  if "$SUDO" -n "$PMSET" -a disablesleep "$value" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  ensure_passwordless_lid_assist
+  "$SUDO" -n "$PMSET" -a disablesleep "$value"
 }
 
 send_command() {
@@ -136,9 +215,9 @@ saved_lid_value() {
 }
 
 enable_lid_assist() {
+  /usr/bin/printf "Lid-closed mode changes a global macOS power setting. Apple Silicon reliability is best on power with airflow.\n" >&2
+  set_disable_sleep 1
   save_lid_snapshot_if_needed
-  /usr/bin/printf "Lid-closed running needs admin permission to run: sudo pmset -a disablesleep 1\n" >&2
-  /usr/bin/sudo /usr/bin/pmset -a disablesleep 1
   /usr/bin/printf "Lid-closed running is on. Keep the Mac on a hard surface with airflow.\n"
 }
 
@@ -154,17 +233,17 @@ restore_lid_assist() {
   battery_sleep="$(saved_lid_value battery || true)"
   ac_sleep="$(saved_lid_value ac || true)"
 
-  /usr/bin/printf "Turning off lid-closed running. Admin permission may be required.\n" >&2
-  /usr/bin/sudo /usr/bin/pmset -a disablesleep 0
+  /usr/bin/printf "Turning off lid-closed running.\n" >&2
+  set_disable_sleep 0
 
   if [[ -n "$battery_sleep" || -n "$ac_sleep" ]]; then
     /usr/bin/printf "Restoring legacy saved sleep timers.\n" >&2
   fi
   if [[ -n "$battery_sleep" ]]; then
-    /usr/bin/sudo /usr/bin/pmset -b sleep "$battery_sleep"
+    "$SUDO" "$PMSET" -b sleep "$battery_sleep"
   fi
   if [[ -n "$ac_sleep" ]]; then
-    /usr/bin/sudo /usr/bin/pmset -c sleep "$ac_sleep"
+    "$SUDO" "$PMSET" -c sleep "$ac_sleep"
   fi
 
   /bin/rm -f "$LID_STATE_FILE"
@@ -343,6 +422,32 @@ case "$command" in
         ;;
       *)
         /usr/bin/printf "Unknown lid command: %s\n" "$subcommand" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+    ;;
+
+  permission|permissions)
+    subcommand="${1:-status}"
+    case "$subcommand" in
+      install|enable)
+        install_passwordless_lid_assist
+        /usr/bin/printf "Installed scoped lid permission at %s\n" "$SUDOERS_PATH"
+        ;;
+      reset|remove|uninstall|disable)
+        reset_passwordless_lid_assist
+        /usr/bin/printf "Removed scoped lid permission at %s\n" "$SUDOERS_PATH"
+        ;;
+      status)
+        if [[ -f "$SUDOERS_PATH" ]]; then
+          /usr/bin/printf "Scoped lid permission is installed at %s\n" "$SUDOERS_PATH"
+        else
+          /usr/bin/printf "Scoped lid permission is not installed.\n"
+        fi
+        ;;
+      *)
+        /usr/bin/printf "Unknown permission command: %s\n" "$subcommand" >&2
         usage >&2
         exit 2
         ;;

@@ -1,0 +1,27 @@
+APP_NAME := Don't Stop
+VERSION ?= 1.0
+DIST_DIR := dist
+RELEASE_APP := $(DIST_DIR)/$(APP_NAME).app
+DMG := $(DIST_DIR)/$(APP_NAME)-$(VERSION).dmg
+DMG_CREATE := scripts/create-dmg.sh
+SIGN_IDENTITY ?=
+NOTARY_PROFILE ?=
+
+.PHONY: dmg release-public notarize
+
+dmg:
+	"$(DMG_CREATE)" "$(RELEASE_APP)" "$(DMG)" "$(APP_NAME)"
+	@printf "Packaged %s\n" "$(DMG)"
+
+release-public:
+	@test -n "$(SIGN_IDENTITY)" || { printf "Set SIGN_IDENTITY to your Developer ID Application certificate name.\n"; exit 2; }
+	@test -n "$(NOTARY_PROFILE)" || { printf "Set NOTARY_PROFILE to your notarytool keychain profile.\n"; exit 2; }
+	codesign --force --deep --options runtime --timestamp --sign "$(SIGN_IDENTITY)" "$(RELEASE_APP)"
+	"$(DMG_CREATE)" "$(RELEASE_APP)" "$(DMG)" "$(APP_NAME)"
+	xcrun notarytool submit "$(DMG)" --keychain-profile "$(NOTARY_PROFILE)" --wait
+	xcrun stapler staple "$(DMG)"
+	xcrun stapler validate "$(DMG)"
+	spctl --assess --type open --context context:primary-signature --verbose=4 "$(DMG)"
+	@printf "Public release ready: %s\n" "$(DMG)"
+
+notarize: release-public

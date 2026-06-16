@@ -5,18 +5,19 @@ Don't Stop is a tiny macOS menu bar app that keeps the Mac awake using native `I
 ## Build and Run
 
 ```sh
+make test
 make build
 open "build/Don't Stop.app"
 ```
 
-The menu bar item is a compact laptop icon with one status word: `Off`, `Awake`, or `Lid`. Its tooltip and menu show whether the app is keeping the Mac awake.
+The menu bar item is a compact laptop icon with one status word: `Ready`, `Awake`, or `Lid`. Its tooltip and menu show whether the app is keeping the Mac awake.
 
 The menu bar control panel shows a compact frosted settings window:
 
 - Stay awake while open: prevents normal idle sleep while the MacBook is open
 - Screen: let the display turn off, or keep it on
 - Stop after: choose when awake mode turns off
-- Run after lid closes: installs one scoped permission rule on first use, then toggles `pmset disablesleep` without repeated prompts
+- Run after lid closes: asks once for scoped permission, then switches lid mode without repeated prompts
 
 Left-click the menu bar item to open the compact control panel. Right-click or Command-click it to open the settings menu.
 
@@ -39,31 +40,37 @@ dont-stop://display-off
 
 In Shortcuts, create a shortcut with an `Open URLs` action and paste one of those URLs. Use a laptop icon and a short name like `Awake` or `Lid`.
 
+## Agent Skill
+
+The repo includes a portable `dont-stop` skill for Codex and Claude Code:
+
+```sh
+make install-skills
+```
+
+Codex can discover the repo skill from `.agents/skills/dont-stop`. Claude Code can discover the project alias from `.claude/skills/dont-stop`. The install target also copies the same skill to `~/.agents/skills/dont-stop` and `~/.claude/skills/dont-stop` for use outside this repo.
+
+See [docs/agent-setup.md](docs/agent-setup.md) for the GitHub-friendly setup steps.
+
+Use it in an agent prompt as `$dont-stop`, for example:
+
+```text
+Use $dont-stop to keep this long-running test command awake and clean it up afterward.
+```
+
 ## Look-Away Reminder
 
-When enabled, Don't Stop shows a full-screen blurred overlay every 25 minutes that says `Look away` and counts down from 30 seconds. Use the menu item `Start Look-Away Break Now` to trigger it manually.
+When enabled, Don't Stop shows a full-screen blurred overlay every 25 minutes with animated eyes, `Look away`, a 30-second countdown, and a glass `Skip break` button. Use the menu item `Start Look-Away Break Now` to trigger it manually.
 
 ## Lid Close Behavior
 
-Don't Stop uses an IOPM assertion for normal idle sleep while the MacBook is open. For lid-closed running, the menu and settings window include `Run after lid closes`, which asks for admin permission once and runs:
+Don't Stop blocks normal idle sleep while the MacBook is open. Lid mode goes further: it lets long-running jobs continue after the lid closes by changing a system-level power setting.
 
-```sh
-sudo pmset -a disablesleep 1
-```
+The first time you enable lid mode, macOS asks for admin permission and Don't Stop installs a narrowly scoped permission so future lid-mode switches do not ask again.
 
-Turning the toggle off runs:
+Keep the Mac on a hard surface with airflow, preferably on power, and turn lid mode off when the long-running job is done. On Apple Silicon, lid-close behavior is partly hardware-gated, so reliability is best on power and even better with an external display attached.
 
-```sh
-sudo pmset -a disablesleep 0
-```
-
-This is a global macOS power setting, not an app-local assertion. Keep the Mac on a hard surface with airflow, preferably on power, and turn the setting off when the long-running job is done.
-
-On first use, Don't Stop installs a scoped sudoers rule so future lid-mode switches do not ask for a password:
-
-```text
-<your-user> ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 1, /usr/bin/pmset -a disablesleep 0
-```
+If the app crashes while lid mode is on, the next app launch detects Don't Stop's lid marker and tries to restore normal sleep behavior without prompting.
 
 ## Terminal Helper
 
@@ -95,6 +102,8 @@ You can manage lid-closed running directly from Terminal:
 ```sh
 ./bin/dont-stop lid on
 ./bin/dont-stop lid off
+./bin/dont-stop permission status
+./bin/dont-stop permission reset
 ```
 
 To keep the display awake too:
@@ -120,3 +129,13 @@ DONT_STOP_APP="$HOME/Applications/Don't Stop.app" dont-stop on --reason codex
 ```
 
 The app releases all assertions when you turn the mode off or quit the menu bar app.
+
+## Release Build
+
+```sh
+make test
+make release
+make dmg
+```
+
+`make release` creates an ad-hoc signed app in `dist/Don't Stop.app`. `make dmg` packages it as `dist/Don't Stop-<version>.dmg`. The app is not notarized yet, so first launch may still require Gatekeeper approval.
