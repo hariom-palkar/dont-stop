@@ -662,7 +662,7 @@ private final class WelcomeWindowController: NSWindowController {
         self.settings = settings
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 306, height: 338),
+            contentRect: NSRect(x: 0, y: 0, width: 306, height: 376),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -736,7 +736,15 @@ private final class WelcomeWindowController: NSWindowController {
             object: NSApp,
             queue: .main
         ) { [weak self] _ in
-            self?.close()
+            guard let self else {
+                return
+            }
+
+            if self.shouldKeepOpenForMouseDown?(NSEvent.mouseLocation) == true {
+                return
+            }
+
+            self.close()
         }
     }
 
@@ -966,6 +974,19 @@ private final class WelcomeWindowController: NSWindowController {
         ).cgColor
     }
 
+    private func applyAgentNudgeAppearance(to panel: AppearanceAwareView) {
+        panel.layer?.backgroundColor = adaptiveColor(
+            for: panel,
+            light: NSColor(calibratedWhite: 1.0, alpha: 0.18),
+            dark: NSColor(calibratedWhite: 1.0, alpha: 0.09)
+        ).cgColor
+        panel.layer?.borderColor = adaptiveColor(
+            for: panel,
+            light: NSColor(calibratedWhite: 1.0, alpha: 0.30),
+            dark: NSColor(calibratedWhite: 1.0, alpha: 0.15)
+        ).cgColor
+    }
+
     private func makeGroup(_ rows: [NSView]) -> NSView {
         let panel = AppearanceAwareView()
         panel.translatesAutoresizingMaskIntoConstraints = false
@@ -1117,17 +1138,25 @@ private final class WelcomeWindowController: NSWindowController {
     }
 
     private func makeAgentSetupNudge() -> NSView {
-        let row = NSView()
+        let row = AppearanceAwareView()
         row.translatesAutoresizingMaskIntoConstraints = false
+        row.wantsLayer = true
+        row.layer?.borderWidth = 1
+        row.layer?.cornerRadius = 12
+        if #available(macOS 10.15, *) {
+            row.layer?.cornerCurve = .continuous
+        }
+        row.onAppearanceChange = { [weak self] row in
+            self?.applyAgentNudgeAppearance(to: row)
+        }
+        applyAgentNudgeAppearance(to: row)
 
-        let button = makeFooterButton(title: "", action: #selector(agentSetupPressed))
+        let button = NSButton(title: "", target: self, action: #selector(agentSetupPressed))
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.isBordered = false
+        button.setButtonType(.momentaryChange)
         button.toolTip = "Open GitHub setup for agent coding editors and CLI wrapping"
         button.setAccessibilityLabel("Use with Codex or Claude on GitHub")
-
-        let icon = NSImageView(image: NSImage(systemSymbolName: "terminal", accessibilityDescription: nil) ?? NSImage())
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
-        icon.contentTintColor = secondaryText
 
         let title = makeLabel("Use with Codex / Claude", size: 11.5, weight: .semibold, color: primaryText)
         title.maximumNumberOfLines = 1
@@ -1147,23 +1176,17 @@ private final class WelcomeWindowController: NSWindowController {
         arrow.contentTintColor = secondaryText
 
         row.addSubview(button)
-        row.addSubview(icon)
         row.addSubview(textStack)
         row.addSubview(arrow)
         NSLayoutConstraint.activate([
-            row.heightAnchor.constraint(equalToConstant: 44),
+            row.heightAnchor.constraint(equalToConstant: 52),
 
             button.leadingAnchor.constraint(equalTo: row.leadingAnchor),
             button.trailingAnchor.constraint(equalTo: row.trailingAnchor),
             button.topAnchor.constraint(equalTo: row.topAnchor),
             button.bottomAnchor.constraint(equalTo: row.bottomAnchor),
 
-            icon.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 14),
-            icon.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 14),
-            icon.heightAnchor.constraint(equalToConstant: 14),
-
-            textStack.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 9),
+            textStack.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 15),
             textStack.trailingAnchor.constraint(lessThanOrEqualTo: arrow.leadingAnchor, constant: -10),
             textStack.centerYAnchor.constraint(equalTo: row.centerYAnchor),
 
@@ -1476,6 +1499,7 @@ private final class LookAwayOverlayController {
     private var windows: [NSWindow] = []
     private var countdownLabels: [NSTextField] = []
     private var countdownTimer: Timer?
+    private var screenParametersObserver: NSObjectProtocol?
     private var remainingSeconds = 0
 
     var onDismiss: (() -> Void)?
@@ -1483,25 +1507,8 @@ private final class LookAwayOverlayController {
     func show(duration: Int = lookAwayDurationSeconds) {
         dismiss(notify: false)
         remainingSeconds = duration
-
-        for screen in NSScreen.screens {
-            let window = NSWindow(
-                contentRect: screen.frame,
-                styleMask: [.borderless],
-                backing: .buffered,
-                defer: false,
-                screen: screen
-            )
-            window.level = .screenSaver
-            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-            window.backgroundColor = .clear
-            window.isOpaque = false
-            window.hasShadow = false
-            window.contentView = makeOverlayView()
-            window.makeKeyAndOrderFront(nil)
-            windows.append(window)
-        }
-
+        startScreenParametersObserver()
+        rebuildOverlayWindows()
         updateCountdownLabels()
         countdownTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             self?.tick()
@@ -1530,6 +1537,7 @@ private final class LookAwayOverlayController {
     private func dismiss(notify: Bool) {
         countdownTimer?.invalidate()
         countdownTimer = nil
+        stopScreenParametersObserver()
         remainingSeconds = 0
         countdownLabels.removeAll()
 
@@ -1541,6 +1549,64 @@ private final class LookAwayOverlayController {
         if notify {
             onDismiss?()
         }
+    }
+
+    private func startScreenParametersObserver() {
+        stopScreenParametersObserver()
+
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: NSApp,
+            queue: .main
+        ) { [weak self] _ in
+            self?.rebuildOverlayWindows()
+        }
+    }
+
+    private func stopScreenParametersObserver() {
+        if let screenParametersObserver {
+            NotificationCenter.default.removeObserver(screenParametersObserver)
+            self.screenParametersObserver = nil
+        }
+    }
+
+    private func rebuildOverlayWindows() {
+        guard remainingSeconds > 0 else {
+            return
+        }
+
+        for window in windows {
+            window.orderOut(nil)
+        }
+        windows.removeAll()
+        countdownLabels.removeAll()
+
+        for screen in NSScreen.screens {
+            let window = makeOverlayWindow(for: screen)
+            window.orderFrontRegardless()
+            windows.append(window)
+        }
+
+        updateCountdownLabels()
+    }
+
+    private func makeOverlayWindow(for screen: NSScreen) -> NSWindow {
+        let window = NSWindow(
+            contentRect: screen.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false,
+            screen: screen
+        )
+        window.setFrame(screen.frame, display: false)
+        window.level = .screenSaver
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        window.hasShadow = false
+        window.hidesOnDeactivate = false
+        window.contentView = makeOverlayView()
+        return window
     }
 
     private func makeOverlayView() -> NSView {
@@ -2149,6 +2215,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var sleepObserver: NSObjectProtocol?
     private var welcomeWindowController: WelcomeWindowController?
     private var transientStatusMenu: NSMenu?
+    private var suppressStatusOpenUntil: Date?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard !terminateIfAnotherInstanceIsRunning() else {
@@ -2182,7 +2249,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             button.setAccessibilityLabel("Don't Stop")
             button.target = self
             button.action = #selector(statusItemClicked(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.sendAction(on: [.leftMouseDown, .rightMouseDown])
         }
 
         installSleepObserver()
@@ -2340,7 +2407,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        if event.type == .rightMouseUp || event.modifierFlags.contains(.command) {
+        if event.type == .rightMouseDown || event.type == .rightMouseUp || event.modifierFlags.contains(.command) {
             showStatusMenu()
             return
         }
@@ -2648,9 +2715,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func toggleWelcomeWindowFromStatusItem() {
         if welcomeWindowController?.window?.isVisible == true {
+            suppressStatusOpenUntil = Date().addingTimeInterval(0.25)
             welcomeWindowController?.close()
             return
         }
+
+        if let suppressStatusOpenUntil,
+           Date() < suppressStatusOpenUntil {
+            return
+        }
+        suppressStatusOpenUntil = nil
 
         showWelcomeWindow()
     }
